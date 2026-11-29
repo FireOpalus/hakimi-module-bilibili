@@ -62,6 +62,7 @@ from hakimi_plugin_sdk.bili_common import (
     wbi_sign as _common_wbi_sign,
 )
 
+from ..bili_bridge import BILI_PRIVATE_TOPICS_SCHEMA
 from ..bot_server import is_persona_owner, untrusted_input
 from ..budget_policy import PATROL_LANE, paid_lane_available
 from ..generation_policy import Scenario
@@ -69,13 +70,15 @@ from ..models import Message, Video
 from ..roaming_logger import redact_public_summary
 from ..security import Rejected, clean_text, configured_secrets, safe_output
 from ..social import owner_target, permits_chat_export
+from ..sqlite_ddl import exec_ddl_statements
 from ..work_usage import model_work
 from ..world_state import private_event_audience
 from .bili_history import SCHEMA as HISTORY_SCHEMA
 from .bili_history import WatchHistory
 from .bilibili import NODE_TRANSPORT_ERRORS, bounded_json
 
-SCHEMA = """
+SCHEMA = (
+    """
 CREATE TABLE IF NOT EXISTS bili_credentials (
  id INTEGER PRIMARY KEY CHECK(id=1), payload BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS bili_device_state (
@@ -94,18 +97,13 @@ CREATE TABLE IF NOT EXISTS bili_watched_history (
  bvid TEXT PRIMARY KEY, run_id TEXT NOT NULL, status TEXT NOT NULL, created REAL NOT NULL,
  summary BLOB
 );
-CREATE TABLE IF NOT EXISTS bili_served_private_topics (
- receipt TEXT PRIMARY KEY
-) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS bili_private_share_priority (
- bvid TEXT PRIMARY KEY REFERENCES bili_watched_history(bvid) ON DELETE CASCADE,
- session_scope TEXT NOT NULL, expires_at REAL NOT NULL
-);
 CREATE TABLE IF NOT EXISTS bili_actions (
  id TEXT PRIMARY KEY, day TEXT NOT NULL, bvid TEXT NOT NULL, kind TEXT NOT NULL,
  status TEXT NOT NULL, created REAL NOT NULL, UNIQUE(bvid,kind)
 );
 """
+    + BILI_PRIVATE_TOPICS_SCHEMA
+)
 MIXIN = MIXIN_KEY_ENC_TAB
 
 
@@ -219,8 +217,8 @@ class BiliWatcher:
         self.public_read_context = ContextVar("bili_public_read_context", default=None)
 
     async def initialize(self):
-        async with self.store.lock:
-            await self.store.db.executescript(SCHEMA + HISTORY_SCHEMA)
+        async with self.store.transaction():
+            await exec_ddl_statements(self.store.db, SCHEMA + HISTORY_SCHEMA)
             row = await self.store.one("SELECT payload FROM bili_credentials WHERE id=1")
             if row:
                 saved = self.store.vault.open("bili-credentials", row[0])
