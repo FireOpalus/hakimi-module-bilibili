@@ -28,7 +28,6 @@ from hakimi_plugin_sdk.bili_common import (
     CREDENTIAL_KEYS,
     GET_PATHS,
     MAX_COVER_THUMB_BYTES,
-    MIXIN_KEY_ENC_TAB,
     POST_PATHS,
     PRIVATE_SHARE_PRIORITY_SECONDS,
     PUBLIC_DEGRADE_ERRORS,
@@ -48,12 +47,6 @@ from hakimi_plugin_sdk.bili_common import (
     validate_cookie,
     video_duration,
 )
-from hakimi_plugin_sdk.bili_common import (
-    wbi_keys as _common_wbi_keys,
-)
-from hakimi_plugin_sdk.bili_common import (
-    wbi_sign as _common_wbi_sign,
-)
 from hakimi_plugin_sdk.bili_http import (
     BUILTIN_ACCOUNT_POLICY,
     SILENT_PATROL_FAILURE_REASONS,
@@ -65,6 +58,10 @@ from hakimi_plugin_sdk.bili_http import (
     merge_credentials,
     parse_patrol_selection,
     strip_legacy_policy_fields,
+)
+from hakimi_plugin_sdk.bili_wbi import (
+    MIXIN_KEY_ENC_TAB,
+    bind_wbi_helpers,
 )
 
 from ..bili_bridge import BILI_PRIVATE_TOPICS_SCHEMA
@@ -125,18 +122,7 @@ class PrivateVideoTopic:
     priority: tuple[int, float, int]
 
 
-def wbi_sign(params, keys, now):
-    return _common_wbi_sign(params, keys, now, error_cls=Rejected)
-
-
-wbi_sign.__wrapped__ = _common_wbi_sign  # type: ignore[attr-defined]
-
-
-def wbi_keys(data):
-    return _common_wbi_keys(data, error_cls=Rejected)
-
-
-wbi_keys.__wrapped__ = _common_wbi_keys  # type: ignore[attr-defined]
+wbi_keys, wbi_sign = bind_wbi_helpers(Rejected)
 
 
 __all__ = [
