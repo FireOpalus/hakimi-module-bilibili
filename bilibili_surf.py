@@ -204,6 +204,8 @@ class BilibiliSurfModule(BaseModule):
     def read_unavailable(self) -> str | None:
         if self.watcher is None:
             return "bili_watcher_unconfigured"
+        if not self.watcher.policy.enabled:
+            return "bili_patrol_disabled"
         if self.watcher.blocked_until > self.watcher.clock():
             return "bili_account_cooling_down"
         return None
@@ -227,13 +229,11 @@ class BilibiliSurfModule(BaseModule):
         return None
 
     def draft_unavailable(self) -> str | None:
-        base = self.read_unavailable()
-        if base:
-            return base
-        assert self.watcher is not None
+        if self.watcher is None:
+            return "bili_watcher_unconfigured"
         if not self.watcher.policy.allow_dynamic_draft:
             return "bili_dynamic_draft_disabled"
-        return None
+        return self.read_unavailable()
 
     async def patrol(self, call: ActionCall) -> Outcome:
         res = await self.dispatch_goal(
