@@ -27,16 +27,22 @@ from hakimi_plugin_sdk.bili_common import (
     COVER_URL_RE,
     CREDENTIAL_KEYS,
     GET_PATHS,
+    LIVE_AUTH_GET_PATHS,
     MAX_COVER_THUMB_BYTES,
+    MID_RE,
     POST_PATHS,
     PRIVATE_SHARE_PRIORITY_SECONDS,
     PUBLIC_DEGRADE_ERRORS,
     PUBLIC_READ_PATHS,
+    RANKING_ALLOWED_RIDS,
     RISK_CODES,
     RISK_COOLDOWN_SECONDS,
     SPI_PATH,
     SUBTITLE_HOSTS,
     USER_AGENT,
+    VC_API_ORIGIN,
+    VC_GET_PATHS,
+    VC_POST_PATHS,
     BiliPolicy,
     CredentialUpdate,
     Pick,
@@ -48,14 +54,22 @@ from hakimi_plugin_sdk.bili_common import (
     video_duration,
 )
 from hakimi_plugin_sdk.bili_http import (
+    ACCOUNT_UNAVAILABLE_ERRORS,
     BUILTIN_ACCOUNT_POLICY,
+    MSGFEED_AT_PATH,
+    MSGFEED_LIKE_PATH,
+    MSGFEED_REPLY_PATH,
+    RELATION_MODIFY_PATH,
     SILENT_PATROL_FAILURE_REASONS,
+    VC_FETCH_MSGS_PATH,
     BiliAccountProtocolMixin,
     build_account_status,
     build_watched_event_payload,
     format_surfed_entry,
     format_watched_lookup,
     merge_credentials,
+    parse_inbox_notifications,
+    parse_owner_dm_messages,
     parse_patrol_selection,
     strip_legacy_policy_fields,
 )
@@ -103,6 +117,9 @@ CREATE TABLE IF NOT EXISTS bili_actions (
  id TEXT PRIMARY KEY, day TEXT NOT NULL, bvid TEXT NOT NULL, kind TEXT NOT NULL,
  status TEXT NOT NULL, created REAL NOT NULL, UNIQUE(bvid,kind)
 );
+CREATE TABLE IF NOT EXISTS bili_followed_ups (
+ mid TEXT PRIMARY KEY, status TEXT NOT NULL, followed_at REAL NOT NULL, payload BLOB NOT NULL
+);
 """
     + BILI_PRIVATE_TOPICS_SCHEMA
 )
@@ -133,18 +150,23 @@ __all__ = [
     "CREDENTIAL_KEYS",
     "GET_PATHS",
     "HISTORY_SCHEMA",
+    "LIVE_AUTH_GET_PATHS",
     "MAX_COVER_THUMB_BYTES",
     "MIXIN",
     "POST_PATHS",
     "PRIVATE_SHARE_PRIORITY_SECONDS",
     "PUBLIC_DEGRADE_ERRORS",
     "PUBLIC_READ_PATHS",
+    "RANKING_ALLOWED_RIDS",
     "RISK_CODES",
     "RISK_COOLDOWN_SECONDS",
     "SCHEMA",
     "SPI_PATH",
     "SUBTITLE_HOSTS",
     "USER_AGENT",
+    "VC_API_ORIGIN",
+    "VC_GET_PATHS",
+    "VC_POST_PATHS",
     "BiliPolicy",
     "BiliWatcher",
     "CredentialUpdate",
@@ -386,11 +408,14 @@ class BiliWatcher(BiliAccountProtocolMixin):
         raise Rejected(reason)
 
     async def nav(self):
-        epoch, mid, keys = await self._fetch_nav_identity()
+        epoch, mid, keys, coin_balance = await self._fetch_nav_identity()
         async with self.policy_lock:
             self._ensure_current(epoch=epoch)
             self.keys = keys
-            self.account = {"mid": mid}
+            acc = {"mid": mid}
+            if coin_balance is not None:
+                acc["coin_balance"] = coin_balance
+            self.account = acc
             async with self.store.transaction():
                 await self.store.db.execute(
                     "UPDATE bili_account_state SET checked_at=?,account=?,last_error=NULL "
@@ -398,6 +423,15 @@ class BiliWatcher(BiliAccountProtocolMixin):
                     (self.clock(), self.store.vault.seal("bili-account", self.account)),
                 )
             return {"status": "valid", "account_mask": "…" + mid[-4:]}
+
+    async def _on_coin_spent(self, spent: int) -> None:
+        await super()._on_coin_spent(spent)
+        if self.account is not None:
+            async with self.store.transaction():
+                await self.store.db.execute(
+                    "UPDATE bili_account_state SET account=? WHERE id=1",
+                    (self.store.vault.seal("bili-account", self.account),),
+                )
 
     async def _is_patrol_hard_stopped(self) -> bool:
         return bool((await self.store.budget_status())["hard_stop"])
@@ -408,24 +442,246 @@ class BiliWatcher(BiliAccountProtocolMixin):
                 0
             ]
 
+    async def _count_day_actions_by_kinds(
+        self, day: str, kinds: frozenset[str] | None = None
+    ) -> int:
+        if kinds is None:
+            return await self._count_day_actions(day)
+        slots = ",".join("?" for _ in kinds)
+        async with self.store.lock:
+            return (
+                await self.store.one(
+                    f"SELECT COUNT(*) FROM bili_actions WHERE day=? AND kind IN ({slots})",
+                    (day, *sorted(kinds)),
+                )
+            )[0]
+
     async def _begin_interaction_action(
         self, bvid: str, kind: str, daily_limit: int
     ) -> tuple[str, str | None]:
-        key = self.store.vault.digest("bili-action", bvid, kind)
+        return await self._begin_kind_interaction_action(bvid, kind, daily_limit, limit_kinds=None)
+
+    async def _begin_kind_interaction_action(
+        self,
+        target: str,
+        kind: str,
+        daily_limit: int,
+        *,
+        limit_kinds: frozenset[str] | None = None,
+    ) -> tuple[str, str | None]:
+        key = self.store.vault.digest("bili-action", target, kind)
         day = self.local().date().isoformat()
         async with self.store.transaction():
             if await self.store.one("SELECT 1 FROM bili_actions WHERE id=?", (key,)):
                 return "skip", None
-            count = (await self.store.one("SELECT COUNT(*) FROM bili_actions WHERE day=?", (day,)))[
-                0
-            ]
+            if limit_kinds is None:
+                count = (
+                    await self.store.one("SELECT COUNT(*) FROM bili_actions WHERE day=?", (day,))
+                )[0]
+            else:
+                slots = ",".join("?" for _ in limit_kinds)
+                count = (
+                    await self.store.one(
+                        f"SELECT COUNT(*) FROM bili_actions WHERE day=? AND kind IN ({slots})",
+                        (day, *sorted(limit_kinds)),
+                    )
+                )[0]
             if count >= daily_limit:
                 return "limit", None
             await self.store.db.execute(
                 "INSERT INTO bili_actions VALUES (?,?,?,?,'sending',?)",
-                (key, day, bvid, kind, self.clock()),
+                (key, day, target, kind, self.clock()),
             )
         return "ok", key
+
+    async def _count_active_auto_follows(self) -> int:
+        async with self.store.lock:
+            has_tbl = await self.store.one(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='bili_followed_ups'"
+            )
+            if not has_tbl:
+                return 0
+            return (
+                await self.store.one("SELECT COUNT(*) FROM bili_followed_ups WHERE status='active'")
+            )[0]
+
+    async def _record_auto_follow(
+        self, *, mid: str, uname: str, reason: str, source_bvid: str
+    ) -> None:
+        now = self.clock()
+        entry = {
+            "mid": mid,
+            "uname": uname,
+            "reason": reason,
+            "source_bvid": source_bvid,
+            "followed_at": now,
+            "status": "active",
+        }
+        async with self.store.transaction():
+            await self.store.db.execute(
+                "INSERT OR REPLACE INTO bili_followed_ups VALUES (?,?,?,?)",
+                (mid, "active", now, self.store.vault.seal("bili-follow:" + mid, entry)),
+            )
+
+    async def list_follows(self) -> dict:
+        async with self.store.lock:
+            has_tbl = await self.store.one(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='bili_followed_ups'"
+            )
+            rows = (
+                await self.store.all(
+                    "SELECT mid,status,followed_at,payload FROM bili_followed_ups "
+                    "ORDER BY followed_at DESC LIMIT 100"
+                )
+                if has_tbl
+                else []
+            )
+        items = []
+        active = 0
+        for row in rows:
+            try:
+                doc = self.store.vault.open("bili-follow:" + str(row["mid"]), row["payload"])
+            except Exception:
+                doc = {
+                    "mid": str(row["mid"]),
+                    "uname": "",
+                    "reason": "",
+                    "source_bvid": "",
+                    "followed_at": float(row["followed_at"]),
+                    "status": str(row["status"]),
+                }
+            if isinstance(doc, dict):
+                doc["status"] = str(row["status"])
+                items.append(doc)
+                if doc["status"] == "active":
+                    active += 1
+        return {"items": items, "total": active, "max_total": self.policy.max_auto_follow_total}
+
+    async def unfollow_up(self, mid: str) -> dict:
+        clean_mid = str(mid or "").strip()
+        if not MID_RE.fullmatch(clean_mid):
+            raise Rejected("invalid_mid")
+        self._ensure_current()
+        if not self.creds.get("bili_jct"):
+            raise Rejected("bili_csrf_missing")
+        await self._request(
+            RELATION_MODIFY_PATH,
+            post={"fid": clean_mid, "act": 2, "re_src": 11, "csrf": self.creds["bili_jct"]},
+        )
+        now = self.clock()
+        async with self.store.transaction():
+            existing = await self.store.one(
+                "SELECT payload FROM bili_followed_ups WHERE mid=?", (clean_mid,)
+            )
+            if existing:
+                try:
+                    doc = self.store.vault.open("bili-follow:" + clean_mid, existing["payload"])
+                except Exception:
+                    doc = {"mid": clean_mid, "uname": "", "reason": "", "source_bvid": ""}
+                doc["status"] = "unfollowed"
+                doc["unfollowed_at"] = now
+            else:
+                doc = {
+                    "mid": clean_mid,
+                    "uname": "",
+                    "reason": "",
+                    "source_bvid": "",
+                    "followed_at": now,
+                    "unfollowed_at": now,
+                    "status": "unfollowed",
+                }
+            await self.store.db.execute(
+                "INSERT OR REPLACE INTO bili_followed_ups VALUES (?,?,?,?)",
+                (
+                    clean_mid,
+                    "unfollowed",
+                    now,
+                    self.store.vault.seal("bili-follow:" + clean_mid, doc),
+                ),
+            )
+        return {"ok": True, "mid": clean_mid, "status": "unfollowed"}
+
+    async def poll_inbox(self) -> dict:
+        self._ensure_current()
+        cfg = self.policy
+        owner_dm_videos = 0
+        inbox_counts = {"reply": 0, "at": 0, "like": 0}
+        if not cfg.enable_owner_dm_watch and not cfg.enable_inbox_digest:
+            return {
+                "ok": True,
+                "owner_dm_videos": 0,
+                "inbox_counts": inbox_counts,
+                "summary": "未开启 Owner 私信投喂或消息摘要",
+            }
+        if not self.creds.get("sessdata"):
+            raise Rejected("bili_credentials_missing")
+        if (
+            cfg.enable_owner_dm_watch
+            and cfg.owner_bili_uid
+            and MID_RE.fullmatch(cfg.owner_bili_uid)
+        ):
+            uid = cfg.owner_bili_uid
+            dm_data = await self._request(
+                VC_FETCH_MSGS_PATH,
+                {"talker_id": uid, "session_type": 1, "begin_seqno": 0, "size": 20},
+                origin="vc",
+            )
+            _, items = parse_owner_dm_messages(dm_data, owner_bili_uid=uid, min_seqno=0)
+            owner_dm_videos = min(3, len(items))
+        if cfg.enable_inbox_digest:
+            for kind, path in (
+                ("reply", MSGFEED_REPLY_PATH),
+                ("at", MSGFEED_AT_PATH),
+                ("like", MSGFEED_LIKE_PATH),
+            ):
+                try:
+                    feed_data = await self._request(path)
+                except Rejected as exc:
+                    if str(exc) not in ACCOUNT_UNAVAILABLE_ERRORS:
+                        raise
+                    continue
+                _, parsed = parse_inbox_notifications(kind, feed_data, since_ts=0.0, limit=10)
+                inbox_counts[kind] = len(parsed)
+        return {
+            "ok": True,
+            "owner_dm_videos": owner_dm_videos,
+            "inbox_counts": inbox_counts,
+            "summary": (
+                f"私信视频 {owner_dm_videos} 条，"
+                f"回复 {inbox_counts['reply']} / @ {inbox_counts['at']} / 赞 {inbox_counts['like']}"
+            ),
+        }
+
+    async def draft_dynamic(
+        self,
+        *,
+        text: str,
+        source: str = "patrol",
+        topic_hint: str = "",
+        source_ref: str = "",
+        images: list | None = None,
+    ) -> dict:
+        self._ensure_current()
+        if not self.policy.allow_dynamic_draft:
+            raise Rejected("bili_dynamic_draft_disabled")
+        drafts = getattr(self.svc, "bili_drafts", None)
+        if drafts is None or not hasattr(drafts, "create_draft"):
+            raise Rejected("bili_drafts_unavailable")
+        raw_source = str(source or "patrol").strip().lower()
+        if raw_source in {"admin", "owner_private", "owner_chat"}:
+            raw_source = "plugin"
+        daily_limit = max(1, min(5, int(self.policy.daily_draft_limit)))
+        draft = await drafts.create_draft(
+            text=text,
+            source=raw_source,
+            topic_hint=topic_hint,
+            source_ref=source_ref,
+            images=images,
+            budget_lane=PATROL_LANE,
+            daily_limit=daily_limit,
+            daily_limit_exclude_sources=("admin", "owner_chat"),
+        )
+        return {"draft": draft}
 
     async def _finish_interaction_action(
         self, token: str, bvid: str, kind: str, status: str
@@ -868,7 +1124,9 @@ class BiliWatcher(BiliAccountProtocolMixin):
             stop_for_risk = result.reason == "risk" or self.blocked_until > self.clock()
             label = (
                 "公开视频学习"
-                if result.mode == "video"
+                if result.mode in {"video", "nas_video"}
+                else "公开音画学习"
+                if result.mode == "nas_audio_keyframes"
                 else "公开资料摘要"
                 if result.mode == "metadata"
                 else "公开文本学习"
@@ -926,6 +1184,18 @@ class BiliWatcher(BiliAccountProtocolMixin):
             uncertain_actions = (
                 await self.store.one("SELECT COUNT(*) FROM bili_actions WHERE status='uncertain'")
             )[0]
+            has_follows = await self.store.one(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='bili_followed_ups'"
+            )
+            auto_followed = (
+                (
+                    await self.store.one(
+                        "SELECT COUNT(*) FROM bili_followed_ups WHERE status='active'"
+                    )
+                )[0]
+                if has_follows
+                else 0
+            )
         return build_account_status(
             policy=self.policy,
             overridden=self.overridden,
@@ -943,4 +1213,6 @@ class BiliWatcher(BiliAccountProtocolMixin):
             watched_counts=watched,
             uncertain_actions=uncertain_actions,
             timezone=self.s.bot_timezone,
+            coin_balance=self._get_coin_balance(),
+            auto_followed_count=auto_followed,
         )

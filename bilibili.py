@@ -18,6 +18,7 @@ from hakimi_plugin_sdk.bili_common import (
 )
 from hakimi_plugin_sdk.bili_http import (
     NODE_TRANSPORT_ERRORS,
+    PUBLIC_DEFAULT_HEADERS,
     SPACE_FEED_PATH,
     VIEW_PATH,
     BiliPublicProtocolMixin,
@@ -74,6 +75,15 @@ class Bilibili(BiliPublicProtocolMixin):
 
     def _public_logger(self) -> logging.Logger:
         return logging.getLogger("hakimi")
+
+    def _public_short_headers(self) -> dict[str, str]:
+        return {
+            "User-Agent": PUBLIC_DEFAULT_HEADERS["User-Agent"],
+            "Accept-Language": PUBLIC_DEFAULT_HEADERS["Accept-Language"],
+            "Sec-Ch-Ua": PUBLIC_DEFAULT_HEADERS["Sec-Ch-Ua"],
+            "Sec-Ch-Ua-Mobile": PUBLIC_DEFAULT_HEADERS["Sec-Ch-Ua-Mobile"],
+            "Sec-Ch-Ua-Platform": PUBLIC_DEFAULT_HEADERS["Sec-Ch-Ua-Platform"],
+        }
 
     def _is_module_enabled(self) -> bool:
         return bool(self.module_enabled())

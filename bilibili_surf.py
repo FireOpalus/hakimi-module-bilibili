@@ -7,6 +7,8 @@ import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal
 
+from pydantic import BaseModel, ConfigDict, Field
+
 from ..budget_policy import PATROL_LANE
 from ..config import Settings
 from ..security import Rejected
@@ -22,6 +24,37 @@ if TYPE_CHECKING:
     from ..models import Message
 
 BackendMode = Literal["local", "remote_node"]
+
+
+class BiliSearchArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+
+    keyword: str = Field(min_length=1, max_length=80)
+    search_type: Literal["video", "bili_user"] = "video"
+    page: int = Field(default=1, ge=1, le=5)
+
+
+class BiliTrendingArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+
+    rid: str = Field(default="", max_length=24)
+
+
+class BiliBrowseArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+
+    kind: Literal["toview", "favorites", "history", "live_following", "rich_dynamics"] = (
+        "rich_dynamics"
+    )
+    media_id: str = Field(default="", max_length=24)
+
+
+class BiliDraftDynamicArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+
+    text: str = Field(min_length=1, max_length=500)
+    topic_hint: str = Field(default="", max_length=100)
+    source_ref: str = Field(default="", max_length=80)
 
 
 class BilibiliSurfModule(BaseModule):
@@ -85,6 +118,50 @@ class BilibiliSurfModule(BaseModule):
                 aliases=(("bilibili_surf", "patrol", False), ("bilibili_surf", "run_once", False)),
                 unavailable=self.patrol_unavailable,
             ),
+            Action(
+                name="bili.search",
+                description="在 B 站按关键词主动搜索视频或 UP 主（只读）",
+                arguments=BiliSearchArgs,
+                budget_lane=PATROL_LANE,
+                effortful=False,
+                window="active",
+                origins=frozenset({"planner", "rule", "admin"}),
+                run=self.search_action,
+                unavailable=self.search_unavailable,
+            ),
+            Action(
+                name="bili.trending",
+                description="查看 B 站全站综合热门或指定分区排行榜（只读）",
+                arguments=BiliTrendingArgs,
+                budget_lane=PATROL_LANE,
+                effortful=False,
+                window="active",
+                origins=frozenset({"planner", "rule", "admin"}),
+                run=self.trending_action,
+                unavailable=self.read_unavailable,
+            ),
+            Action(
+                name="bili.browse",
+                description="只读浏览 B 站稍后再看、收藏夹、观看历史、关注直播或图文动态",
+                arguments=BiliBrowseArgs,
+                budget_lane=PATROL_LANE,
+                effortful=False,
+                window="active",
+                origins=frozenset({"planner", "rule", "admin"}),
+                run=self.browse_action,
+                unavailable=self.browse_unavailable,
+            ),
+            Action(
+                name="bili.draft_dynamic",
+                description="起草一条 B 站动态草稿提交给 Owner 审批（绝不直接公开发布）",
+                arguments=BiliDraftDynamicArgs,
+                budget_lane=PATROL_LANE,
+                effortful=False,
+                window="active",
+                origins=frozenset({"planner", "rule", "admin"}),
+                run=self.draft_dynamic_action,
+                unavailable=self.draft_unavailable,
+            ),
         )
 
     def local_activity(self, context, available, unfunded):
@@ -124,6 +201,40 @@ class BilibiliSurfModule(BaseModule):
             return "bili_account_cooling_down"
         return None
 
+    def read_unavailable(self) -> str | None:
+        if self.watcher is None:
+            return "bili_watcher_unconfigured"
+        if self.watcher.blocked_until > self.watcher.clock():
+            return "bili_account_cooling_down"
+        return None
+
+    def search_unavailable(self) -> str | None:
+        base = self.read_unavailable()
+        if base:
+            return base
+        assert self.watcher is not None
+        if not self.watcher.policy.allow_search:
+            return "bili_search_disabled"
+        return None
+
+    def browse_unavailable(self) -> str | None:
+        base = self.read_unavailable()
+        if base:
+            return base
+        assert self.watcher is not None
+        if not self.watcher.creds.get("sessdata"):
+            return "bili_credentials_missing"
+        return None
+
+    def draft_unavailable(self) -> str | None:
+        base = self.read_unavailable()
+        if base:
+            return base
+        assert self.watcher is not None
+        if not self.watcher.policy.allow_dynamic_draft:
+            return "bili_dynamic_draft_disabled"
+        return None
+
     async def patrol(self, call: ActionCall) -> Outcome:
         res = await self.dispatch_goal(
             {"action_type": "patrol", "slot": "life-" + call.ticket["id"]}
@@ -139,6 +250,56 @@ class BilibiliSurfModule(BaseModule):
                 "gated_skip", res.reason or run.get("reason") or status or "patrol_unavailable"
             )
         return Outcome("done", res.reason or status or "patrol_completed")
+
+    async def search_action(self, call: ActionCall) -> Outcome:
+        if self.watcher is None:
+            return Outcome("gated_skip", "bili_watcher_unconfigured")
+        args = call.args
+        try:
+            res = await self.watcher.search(
+                getattr(args, "keyword", ""),
+                search_type=getattr(args, "search_type", "video"),
+                page=getattr(args, "page", 1),
+            )
+        except Rejected as exc:
+            return Outcome("gated_skip", str(exc))
+        return Outcome("done", "search_completed", {"result": res})
+
+    async def trending_action(self, call: ActionCall) -> Outcome:
+        if self.watcher is None:
+            return Outcome("gated_skip", "bili_watcher_unconfigured")
+        rid = getattr(call.args, "rid", "") or None
+        try:
+            res = await self.watcher.trending(rid=rid)
+        except Rejected as exc:
+            return Outcome("gated_skip", str(exc))
+        return Outcome("done", "trending_completed", {"result": res})
+
+    async def browse_action(self, call: ActionCall) -> Outcome:
+        if self.watcher is None:
+            return Outcome("gated_skip", "bili_watcher_unconfigured")
+        try:
+            res = await self.watcher.browse(
+                getattr(call.args, "kind", "rich_dynamics"),
+                media_id=getattr(call.args, "media_id", ""),
+            )
+        except Rejected as exc:
+            return Outcome("gated_skip", str(exc))
+        return Outcome("done", "browse_completed", {"result": res})
+
+    async def draft_dynamic_action(self, call: ActionCall) -> Outcome:
+        if self.watcher is None:
+            return Outcome("gated_skip", "bili_watcher_unconfigured")
+        try:
+            res = await self.watcher.draft_dynamic(
+                text=getattr(call.args, "text", ""),
+                source="patrol",
+                topic_hint=getattr(call.args, "topic_hint", ""),
+                source_ref=getattr(call.args, "source_ref", ""),
+            )
+        except Rejected as exc:
+            return Outcome("gated_skip", str(exc))
+        return Outcome("done", "draft_created", {"result": res})
 
     async def social_material(self, ticket: dict) -> str:
         if self.backend_mode == "remote_node":
