@@ -976,6 +976,19 @@ class BiliWatcher(BiliAccountProtocolMixin):
                     # Persist the fallback summary, then stop Bili requests on risk.
                     # The fallback model used only material screened before download.
                     self._ensure_current(epoch=epoch, allow_cooldown=stop_for_risk)
+                    if label == "公开长片转写排队":
+                        async with self.store.transaction():
+                            await self.store.db.execute(
+                                "UPDATE bili_watched_history SET status='whisper_queued' "
+                                "WHERE bvid=? AND run_id=? AND status IN ('analyzing','uncertain')",
+                                (pick.bvid, key),
+                            )
+                            if experience:
+                                await experience.finish_read_tx()
+                        if stop_for_risk:
+                            reason = "bili_account_risk"
+                            break
+                        continue
                     summary = redact_public_summary(
                         safe_output(summary, self.svc.secrets, limit=1000)
                     )
@@ -1127,6 +1140,12 @@ class BiliWatcher(BiliAccountProtocolMixin):
                 if result.mode in {"video", "nas_video"}
                 else "公开音画学习"
                 if result.mode == "nas_audio_keyframes"
+                else "公开长片转写学习"
+                if result.mode == "whisper_keyframes"
+                else "公开长片转写排队"
+                if result.mode == "whisper_queued"
+                else "公开关键帧摘要"
+                if result.mode == "cn_storyboard"
                 else "公开资料摘要"
                 if result.mode == "metadata"
                 else "公开文本学习"
